@@ -290,12 +290,30 @@
         const ctx = drawingCanvas.getContext('2d');
         const overlayCtx = overlayCanvas.getContext('2d');
 
-        // 设置画布尺寸
+        // 设置画布尺寸（尺寸未变则不动，变化时先备份再回填，避免清空已画内容）
         function setCanvasSize() {
-            drawingCanvas.width = videoElement.videoWidth;
-            drawingCanvas.height = videoElement.videoHeight;
-            overlayCanvas.width = videoElement.videoWidth;
-            overlayCanvas.height = videoElement.videoHeight;
+            const w = videoElement.videoWidth;
+            const h = videoElement.videoHeight;
+            if (!w || !h) return;
+            if (drawingCanvas.width === w && drawingCanvas.height === h) return;
+
+            // 备份当前画作
+            const backup = document.createElement('canvas');
+            backup.width = drawingCanvas.width;
+            backup.height = drawingCanvas.height;
+            if (backup.width && backup.height) {
+                backup.getContext('2d').drawImage(drawingCanvas, 0, 0);
+            }
+
+            drawingCanvas.width = w;
+            drawingCanvas.height = h;
+            overlayCanvas.width = w;
+            overlayCanvas.height = h;
+
+            // 回填画作
+            if (backup.width && backup.height) {
+                ctx.drawImage(backup, 0, 0);
+            }
         }
 
         // 初始化手部追踪
@@ -306,11 +324,13 @@
         });
 
         // 配置手部追踪
+        // modelComplexity 用 0：landmark 精度几乎无差别，帧率翻倍，追踪反而更稳
+        // 置信度 0.6：过高会导致手转动时频繁丢失检测
         hands.setOptions({
             maxNumHands: 1,
-            modelComplexity: 1,
-            minDetectionConfidence: 0.8,  // 提高检测置信度阈值
-            minTrackingConfidence: 0.8    // 提高跟踪置信度阈值
+            modelComplexity: 0,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
         });
 
         // 变量初始化
@@ -323,6 +343,34 @@
         let currentColor = '#FF0000'; // 默认红色
         let currentWidth = 3; // 默认中等宽度
 
+        // ===== 手势判定参数 =====
+        const PINCH_ENTER = 0.35;    // 归一化捏合比小于该值 → 视为捏合（落笔）
+        const PINCH_EXIT = 0.50;     // 大于该值 → 视为松开（抬笔），与 ENTER 形成滞回
+        const DWELL_FRAMES = 3;      // 连续满足条件的帧数，抑制抖动误判
+        const SMOOTH_ALPHA = 0.35;   // 坐标平滑系数：越小越稳，越大越跟手
+        const HAND_LOST_FRAMES = 5;  // 连续丢失多少帧后复位绘制状态
+
+        // ===== 手势运行时状态 =====
+        let pinchStreak = 0;   // 连续捏合帧计数
+        let openStreak = 0;    // 连续松开帧计数
+        let lostStreak = 0;    // 连续丢手帧计数
+        let smoothX = null;    // EMA 平滑后的笔尖坐标
+        let smoothY = null;
+        let midX = 0;          // 上一次曲线终点（相邻点中点）
+        let midY = 0;
+        let hasLastMid = false; // 是否已有可续接的曲线终点
+
+        // 复位所有手势状态，避免残留状态污染下一笔
+        function resetGestureState() {
+            isDrawing = false;
+            pinchStreak = 0;
+            openStreak = 0;
+            lostStreak = 0;
+            smoothX = null;
+            smoothY = null;
+            hasLastMid = false;
+        }
+
         // 手部追踪结果处理
         hands.onResults((results) => {
             if (!isTracking) return;
@@ -330,59 +378,113 @@
             // 清除覆盖层画布
             overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
-            // 重置手部检测状态
-            handDetected = false;
-            statusText.textContent = "等待手部检测...";
+            const hasHand = results.multiHandLandmarks && results.multiHandLandmarks.length > 0;
 
-            // 检测到手部
-            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-                const handLandmarks = results.multiHandLandmarks[0];
-                handDetected = true;
-                statusText.textContent = "手部已检测到，请合并食指和拇指开始绘图";
-                
-                // 在覆盖层画布上绘制手部地标和连线，这样不会干扰绘图
-                drawHandLandmarks(handLandmarks);
-                
-                // 获取食指指尖和拇指指尖坐标
-                const indexFingerTip = handLandmarks[8];  // 食指指尖
-                const thumbTip = handLandmarks[4];       // 拇指指尖
-                
-                const indexX = indexFingerTip.x * drawingCanvas.width;
-                const indexY = indexFingerTip.y * drawingCanvas.height;
-                const thumbX = thumbTip.x * drawingCanvas.width;
-                const thumbY = thumbTip.y * drawingCanvas.height;
-                
-                // 计算食指和拇指指尖之间的距离
-                const distance = Math.hypot(indexX - thumbX, indexY - thumbY);
-                
-                // 定义合并阈值（根据屏幕尺寸调整）
-                const pinchThreshold = Math.min(drawingCanvas.width, drawingCanvas.height) * 0.05;
-                
-                // 如果食指和拇指合并（距离小于阈值），开始绘图
-                if (distance < pinchThreshold) {
-                    statusText.textContent = "正在绘图...";
-                    if (!isDrawing) {
+            // ---- 未检测到手：累计丢手帧数，超阈值后复位，防止恢复检测时画出横穿画布的长直线 ----
+            if (!hasHand) {
+                handDetected = false;
+                statusText.textContent = "等待手部检测...";
+                if (++lostStreak >= HAND_LOST_FRAMES) {
+                    resetGestureState();
+                }
+                return;
+            }
+
+            handDetected = true;
+            lostStreak = 0;
+
+            const handLandmarks = results.multiHandLandmarks[0];
+            // 在覆盖层画布上绘制手部地标和连线，这样不会干扰绘图
+            drawHandLandmarks(handLandmarks);
+
+            const indexTip = handLandmarks[8];  // 食指指尖
+            const thumbTip = handLandmarks[4];  // 拇指指尖
+            const wrist    = handLandmarks[0];  // 手腕
+            const midMcp   = handLandmarks[9];  // 中指根部
+
+            const W = drawingCanvas.width;
+            const H = drawingCanvas.height;
+
+            // ---- 用手掌尺度归一化，消除手离摄像头远近带来的阈值失效 ----
+            const handScale = Math.hypot((wrist.x - midMcp.x) * W, (wrist.y - midMcp.y) * H) || 1;
+
+            // 拇指-食指间距；z 方向给 0.5 权重，减弱手掌前倾时 2D 距离被压缩导致的误判
+            const pinchDist = Math.hypot(
+                (indexTip.x - thumbTip.x) * W,
+                (indexTip.y - thumbTip.y) * H,
+                (indexTip.z - thumbTip.z) * W * 0.5
+            );
+            const pinchRatio = pinchDist / handScale;
+
+            // ---- 滞回判定 + 连续帧确认 ----
+            if (!isDrawing) {
+                if (pinchRatio < PINCH_ENTER) {
+                    openStreak = 0;
+                    if (++pinchStreak >= DWELL_FRAMES) {
+                        // 落笔
                         isDrawing = true;
-                        lastX = indexX;
-                        lastY = indexY;
-                    } else {
-                        // 绘制线条
-                        ctx.beginPath();
-                        ctx.moveTo(lastX, lastY);
-                        ctx.lineTo(indexX, indexY);
-                        ctx.strokeStyle = currentColor;
-                        ctx.lineWidth = currentWidth;
-                        ctx.lineCap = 'round';
-                        ctx.lineJoin = 'round';
-                        ctx.stroke();
-
-                        lastX = indexX;
-                        lastY = indexY;
+                        pinchStreak = 0;
+                        smoothX = null;
+                        smoothY = null;
+                        hasLastMid = false;
                     }
                 } else {
-                    isDrawing = false;
+                    pinchStreak = 0;
+                }
+            } else {
+                if (pinchRatio > PINCH_EXIT) {
+                    pinchStreak = 0;
+                    if (++openStreak >= DWELL_FRAMES) {
+                        // 抬笔
+                        resetGestureState();
+                    }
+                } else {
+                    openStreak = 0;
                 }
             }
+
+            if (!isDrawing) {
+                statusText.textContent = "手部已检测到，请合并食指和拇指开始绘图";
+                return;
+            }
+
+            // ---- 笔尖取拇指与食指的中点，比单用食指尖更贴合视觉落点 ----
+            const penX = ((indexTip.x + thumbTip.x) / 2) * W;
+            const penY = ((indexTip.y + thumbTip.y) / 2) * H;
+
+            // ---- EMA 平滑，抑制关键点高频抖动 ----
+            if (smoothX === null) {
+                smoothX = penX;
+                smoothY = penY;
+                lastX = penX;
+                lastY = penY;
+            } else {
+                smoothX += SMOOTH_ALPHA * (penX - smoothX);
+                smoothY += SMOOTH_ALPHA * (penY - smoothY);
+            }
+
+            // ---- 用相邻点中点做二次贝塞尔，笔迹更平滑 ----
+            const curMidX = (lastX + smoothX) / 2;
+            const curMidY = (lastY + smoothY) / 2;
+
+            if (hasLastMid) {
+                ctx.beginPath();
+                ctx.moveTo(midX, midY);
+                ctx.quadraticCurveTo(lastX, lastY, curMidX, curMidY);
+                ctx.strokeStyle = currentColor;
+                ctx.lineWidth = currentWidth;
+                ctx.lineCap = 'round';
+                ctx.lineJoin = 'round';
+                ctx.stroke();
+            }
+
+            midX = curMidX;
+            midY = curMidY;
+            hasLastMid = true;
+            lastX = smoothX;
+            lastY = smoothY;
+
+            statusText.textContent = "正在绘图...";
         });
 
         // 在覆盖层上绘制手部地标和连线
@@ -440,6 +542,13 @@
             }
         }
 
+        // 送进 MediaPipe 的输入画布：降到 640x360 再推理，帧率更高、追踪更稳
+        const inputCanvas = document.createElement('canvas');
+        inputCanvas.width = 640;
+        inputCanvas.height = 360;
+        const inputCtx = inputCanvas.getContext('2d');
+        let busy = false; // 上一帧还没推理完就跳过本帧，避免帧堆积导致延迟越来越大
+
         // 启动摄像头和手部追踪
         function startCamera() {
             navigator.mediaDevices.getUserMedia({
@@ -454,8 +563,13 @@
                     // 创建摄像头处理对象
                     camera = new Camera(videoElement, {
                         onFrame: async () => {
-                            if (isTracking) {
-                                await hands.send({ image: videoElement });
+                            if (!isTracking || busy) return;
+                            busy = true;
+                            try {
+                                inputCtx.drawImage(videoElement, 0, 0, inputCanvas.width, inputCanvas.height);
+                                await hands.send({ image: inputCanvas });
+                            } finally {
+                                busy = false;
                             }
                         },
                         width: 1280,
@@ -495,6 +609,7 @@
 
         // 事件监听器
         startBtn.addEventListener('click', () => {
+            resetGestureState();
             isTracking = true;
             startBtn.disabled = true;
             stopBtn.disabled = false;
@@ -503,6 +618,7 @@
 
         stopBtn.addEventListener('click', () => {
             isTracking = false;
+            resetGestureState();
             startBtn.disabled = false;
             stopBtn.disabled = true;
             statusText.textContent = "已停止追踪，请点击开始追踪按钮";
@@ -510,6 +626,7 @@
         });
 
         clearBtn.addEventListener('click', () => {
+            resetGestureState();
             ctx.clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
         });
         

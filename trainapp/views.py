@@ -7,7 +7,7 @@ from django.conf import settings
 import threading
 from datetime import datetime
 import sys
-import pkg_resources  # 新增导入，用于获取包信息
+from importlib.metadata import version as get_package_version, PackageNotFoundError
 import os  # 确保已导入os模块
 import torch
 from django.urls import reverse
@@ -103,13 +103,13 @@ def version_info(request):
     package_versions = []
     for package in required_packages:
         try:
-            version = pkg_resources.get_distribution(package).version
+            version = get_package_version(package)
             package_versions.append({
                 'name': package,
                 'version': version,
                 'status': 'installed'
             })
-        except pkg_resources.DistributionNotFound:
+        except PackageNotFoundError:
             package_versions.append({
                 'name': package,
                 'version': '未安装',
